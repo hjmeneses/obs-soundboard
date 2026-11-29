@@ -3,11 +3,13 @@
 #include <QWidget>
 
 #include <obs.hpp>
+#include <obs-frontend-api.h>
 
 #include <QPointer>
 #include <QStyledItemDelegate>
 
 #include <memory>
+#include <vector>
 
 class MediaControls;
 class MediaObj;
@@ -30,6 +32,33 @@ private:
 	bool actionsEnabled = false;
 
 	QAction *renameMedia = nullptr;
+
+	/* Extra players for sounds marked "overlap". They copy the main source's
+	 * volume, mute, monitoring, tracks and filters, so they sound the same. */
+	struct Voice {
+		OBSSourceAutoRelease source;
+		QString path;
+		QString filterSig;
+		uint64_t started = 0;
+	};
+	std::vector<Voice> voices;
+	void playOnVoice(MediaObj *obj);
+	void syncVoice(Voice &v);
+	void syncVoices();
+	void releaseVoices();
+	std::vector<OBSSignal> mainSignals;
+
+	/* Stop all, with an optional fade out */
+	obs_hotkey_id stopAllHotkey = OBS_INVALID_HOTKEY_ID;
+	uint32_t stopFadeMs = 300;
+	uint64_t playGeneration = 0;
+
+	/* Sounds triggered by a transition or a scene */
+	std::vector<OBSSignal> transitionSignals;
+	bool triggersArmed = false;
+	void hookTransitions();
+	void playTriggered(int type, const QString &name);
+	static void onTransitionStart(void *data, calldata_t *cd);
 
 private slots:
 	void on_list_itemClicked();
@@ -61,6 +90,10 @@ public:
 	void load(OBSData saveData);
 
 	void createSource();
+	void onFrontendEvent(enum obs_frontend_event event);
+
+public slots:
+	void stopAll();
 
 protected:
 	virtual void dragEnterEvent(QDragEnterEvent *event) override;

@@ -13,8 +13,10 @@
 #include "components/MediaControls.hpp"
 #include "dialogs/MediaEdit.hpp"
 #include "models/MediaData.hpp"
+#include "audio/SoundGain.hpp"
 
 #include <QAction>
+#include <QTimer>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QFileInfo>
@@ -66,20 +68,50 @@ void onSave(obs_data_t *saveData, bool saving, void *data)
 
 void onEvent(enum obs_frontend_event event, void *data)
 {
-	Soundboard *sb = static_cast<Soundboard *>(data);
+	static_cast<Soundboard *>(data)->onFrontendEvent(event);
+}
 
+/* Output channels: the main player uses 63, the overlap voices the ones below */
+constexpr uint32_t MAIN_CHANNEL = 63;
+constexpr uint32_t VOICE_COUNT = 4;
+constexpr uint32_t FIRST_VOICE_CHANNEL = MAIN_CHANNEL - VOICE_COUNT;
+} // namespace
+
+void Soundboard::onFrontendEvent(enum obs_frontend_event event)
+{
 	switch (event) {
 	case OBS_FRONTEND_EVENT_FINISHED_LOADING:
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
-		sb->createSource();
+		createSource();
+		hookTransitions();
+		/* Loading a collection sets its scene: that is not a scene change to react to */
+		QTimer::singleShot(1500, this, [this]() { triggersArmed = true; });
+		break;
+	case OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED:
+		hookTransitions();
+		break;
+	case OBS_FRONTEND_EVENT_SCENE_CHANGED: {
+		OBSSourceAutoRelease scene = obs_frontend_get_current_scene();
+		if (scene)
+			playTriggered(TRIGGER_SCENE, QT_UTF8(obs_source_get_name(scene)));
+		break;
+	}
+	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
+		triggersArmed = false;
 		break;
 	case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
-		sb->clear();
+		triggersArmed = false;
+		transitionSignals.clear();
+		clear();
+		break;
+	case OBS_FRONTEND_EVENT_EXIT:
+		transitionSignals.clear();
+		releaseVoices();
+		break;
 	default:
 		break;
 	};
 }
-} // namespace
 
 Soundboard::Soundboard(QWidget *parent) : QWidget(parent), ui(new Ui_Soundboard)
 {
@@ -112,12 +144,24 @@ Soundboard::Soundboard(QWidget *parent) : QWidget(parent), ui(new Ui_Soundboard)
 	addAction(renameMedia);
 
 	connect(ui->list->itemDelegate(), &QAbstractItemDelegate::closeEditor, this, &Soundboard::mediaNameEdited);
+
+	stopAllHotkey = obs_hotkey_register_frontend(
+		"Soundboard.StopAll", obs_module_text("StopAllHotkey"),
+		[](void *data, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (pressed)
+				QMetaObject::invokeMethod(static_cast<Soundboard *>(data), "stopAll",
+							  Qt::QueuedConnection);
+		},
+		this);
+
+	voices.resize(VOICE_COUNT);
 }
 
 Soundboard::~Soundboard()
 {
 	obs_frontend_remove_event_callback(onEvent, this);
 	obs_frontend_remove_save_callback(onSave, this);
+	obs_hotkey_unregister(stopAllHotkey);
 }
 
 MediaObj *Soundboard::getCurrentMediaObj()
@@ -153,7 +197,223 @@ void Soundboard::createSource()
 		ui->mediaControls->SetSource(source.Get());
 	}
 
-	obs_set_output_source(63, source);
+	obs_set_output_source(MAIN_CHANNEL, source);
+	if (!source)
+		return;
+
+	/* Per-sound volume and fades go through our own filter, so the mixer
+	 * fader stays the master volume of the soundboard */
+	SoundGainGet(source);
+
+	/* Voices follow the main source's fader and mute */
+	mainSignals.clear();
+	signal_handler_t *sh = obs_source_get_signal_handler(source);
+	auto follow = [](void *data, calldata_t *) {
+		QMetaObject::invokeMethod(static_cast<Soundboard *>(data), [sb = static_cast<Soundboard *>(data)]() {
+			sb->syncVoices();
+		});
+	};
+	mainSignals.emplace_back(sh, "volume", follow, this);
+	mainSignals.emplace_back(sh, "mute", follow, this);
+	mainSignals.emplace_back(sh, "audio_monitoring", follow, this);
+	mainSignals.emplace_back(sh, "audio_mixers", follow, this);
+	mainSignals.emplace_back(sh, "audio_balance", follow, this);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Overlap voices
+
+void Soundboard::syncVoice(Voice &v)
+{
+	if (!v.source || !source)
+		return;
+
+	obs_source_set_volume(v.source, obs_source_get_volume(source));
+	obs_source_set_muted(v.source, obs_source_muted(source));
+	obs_source_set_monitoring_type(v.source, obs_source_get_monitoring_type(source));
+	obs_source_set_audio_mixers(v.source, obs_source_get_audio_mixers(source));
+	obs_source_set_balance_value(v.source, obs_source_get_balance_value(source));
+
+	/* Same filters as the main source (a limiter, for example), copied only
+	 * when they change */
+	struct Collect {
+		QString sig;
+		std::vector<obs_source_t *> filters;
+	} c;
+	obs_source_enum_filters(
+		source,
+		[](obs_source_t *, obs_source_t *f, void *p) {
+			Collect *c = static_cast<Collect *>(p);
+			if (strcmp(obs_source_get_unversioned_id(f), SOUND_GAIN_FILTER_ID) == 0)
+				return;
+			OBSDataAutoRelease s = obs_source_get_settings(f);
+			c->sig += QT_UTF8(obs_source_get_unversioned_id(f)) + (obs_source_enabled(f) ? "+" : "-") +
+				  QT_UTF8(obs_data_get_json(s)) + "|";
+			c->filters.push_back(f);
+		},
+		&c);
+
+	if (c.sig == v.filterSig)
+		return;
+	v.filterSig = c.sig;
+
+	std::vector<obs_source_t *> old;
+	obs_source_enum_filters(
+		v.source,
+		[](obs_source_t *, obs_source_t *f, void *p) {
+			if (strcmp(obs_source_get_unversioned_id(f), SOUND_GAIN_FILTER_ID) != 0)
+				static_cast<std::vector<obs_source_t *> *>(p)->push_back(f);
+		},
+		&old);
+	for (obs_source_t *f : old)
+		obs_source_filter_remove(v.source, f);
+
+	SoundGainGet(v.source);
+	for (obs_source_t *f : c.filters) {
+		OBSDataAutoRelease s = obs_source_get_settings(f);
+		OBSSourceAutoRelease dup =
+			obs_source_create_private(obs_source_get_id(f), obs_source_get_name(f), s);
+		if (!dup)
+			continue;
+		obs_source_set_enabled(dup, obs_source_enabled(f));
+		obs_source_filter_add(v.source, dup);
+	}
+}
+
+void Soundboard::syncVoices()
+{
+	for (Voice &v : voices)
+		syncVoice(v);
+}
+
+void Soundboard::releaseVoices()
+{
+	for (uint32_t i = 0; i < voices.size(); i++) {
+		if (voices[i].source)
+			obs_set_output_source(FIRST_VOICE_CHANNEL + i, nullptr);
+		voices[i] = Voice();
+	}
+}
+
+void Soundboard::playOnVoice(MediaObj *obj)
+{
+	/* A free voice; if all are busy, the one that started first */
+	uint32_t pick = 0;
+	uint64_t oldest = UINT64_MAX;
+	for (uint32_t i = 0; i < voices.size(); i++) {
+		Voice &v = voices[i];
+		if (!v.source) {
+			pick = i;
+			break;
+		}
+		obs_media_state st = obs_source_media_get_state(v.source);
+		if (st != OBS_MEDIA_STATE_PLAYING && st != OBS_MEDIA_STATE_PAUSED &&
+		    st != OBS_MEDIA_STATE_OPENING && st != OBS_MEDIA_STATE_BUFFERING) {
+			pick = i;
+			break;
+		}
+		if (v.started < oldest) {
+			oldest = v.started;
+			pick = i;
+		}
+	}
+
+	Voice &v = voices[pick];
+	if (!v.source) {
+		QString name = QTStr("Soundboard") + " " + QString::number(pick + 2);
+		v.source = obs_source_create_private("ffmpeg_source", QT_TO_UTF8(name), nullptr);
+		if (!v.source)
+			return;
+		obs_set_output_source(FIRST_VOICE_CHANNEL + pick, v.source);
+	}
+
+	syncVoice(v);
+	SoundGainSet(v.source, obj->getVolume());
+	v.started = os_gettime_ns();
+
+	if (v.path == obj->getPath()) {
+		obs_source_media_restart(v.source);
+		return;
+	}
+	v.path = obj->getPath();
+
+	OBSDataAutoRelease settings = obs_data_create();
+	obs_data_set_bool(settings, "is_local_file", true);
+	obs_data_set_string(settings, "local_file", QT_TO_UTF8(v.path));
+	obs_data_set_bool(settings, "looping", obj->loopEnabled());
+	obs_data_set_bool(settings, "restart_on_activate", false);
+	obs_data_set_bool(settings, "close_when_inactive", false);
+	obs_source_update(v.source, settings);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Stop all
+
+void Soundboard::stopAll()
+{
+	std::vector<obs_source_t *> players;
+	if (source)
+		players.push_back(source);
+	for (Voice &v : voices)
+		if (v.source)
+			players.push_back(v.source);
+
+	auto stopNow = [this]() {
+		if (source)
+			obs_source_media_stop(source);
+		for (Voice &v : voices)
+			if (v.source)
+				obs_source_media_stop(v.source);
+	};
+
+	if (stopFadeMs == 0) {
+		stopNow();
+		return;
+	}
+
+	for (obs_source_t *p : players)
+		SoundGainSet(p, 0.0f, stopFadeMs);
+
+	/* A sound started during the fade cancels the stop */
+	uint64_t gen = playGeneration;
+	QTimer::singleShot(stopFadeMs + 30, this, [this, gen, stopNow]() {
+		if (gen == playGeneration)
+			stopNow();
+	});
+}
+
+// ------------------------------------------------------------------------------------------------
+// Triggers
+
+void Soundboard::onTransitionStart(void *data, calldata_t *cd)
+{
+	obs_source_t *t = static_cast<obs_source_t *>(calldata_ptr(cd, "source"));
+	if (!t)
+		return;
+	QString name = QT_UTF8(obs_source_get_name(t));
+	Soundboard *sb = static_cast<Soundboard *>(data);
+	QMetaObject::invokeMethod(sb, [sb, name]() { sb->playTriggered(TRIGGER_TRANSITION, name); });
+}
+
+void Soundboard::hookTransitions()
+{
+	transitionSignals.clear();
+	struct obs_frontend_source_list list = {};
+	obs_frontend_get_transitions(&list);
+	for (size_t i = 0; i < list.sources.num; i++) {
+		signal_handler_t *sh = obs_source_get_signal_handler(list.sources.array[i]);
+		transitionSignals.emplace_back(sh, "transition_start", onTransitionStart, this);
+	}
+	obs_frontend_source_list_free(&list);
+}
+
+void Soundboard::playTriggered(int type, const QString &name)
+{
+	if (!triggersArmed)
+		return;
+	for (MediaObj *obj : MediaObj::all())
+		if (obj->getTriggerType() == type && obj->getTriggerName() == name)
+			play(obj);
 }
 
 OBSDataArray Soundboard::saveMedia()
@@ -171,6 +431,9 @@ OBSDataArray Soundboard::saveMedia()
 		obs_data_set_string(settings, "path", QT_TO_UTF8(obj->getPath()));
 		obs_data_set_bool(settings, "loop", obj->loopEnabled());
 		obs_data_set_double(settings, "volume", (double)obj->getVolume());
+		obs_data_set_bool(settings, "overlap", obj->overlapEnabled());
+		obs_data_set_int(settings, "trigger_type", obj->getTriggerType());
+		obs_data_set_string(settings, "trigger_name", QT_TO_UTF8(obj->getTriggerName()));
 
 		OBSDataArrayAutoRelease hotkeyArray = obs_hotkey_save(obj->getHotkey());
 		obs_data_set_array(settings, "sound_hotkey", hotkeyArray);
@@ -200,6 +463,9 @@ void Soundboard::loadMedia(OBSDataArray array)
 		obs_hotkey_load(obj->getHotkey(), hotkeyArray);
 		obj->setLoopEnabled(loop);
 		obj->setVolume(volume);
+		obj->setOverlap(obs_data_get_bool(settings, "overlap"));
+		obj->setTrigger((int)obs_data_get_int(settings, "trigger_type"),
+				QT_UTF8(obs_data_get_string(settings, "trigger_name")));
 	}
 }
 
@@ -228,6 +494,10 @@ void Soundboard::save(OBSData saveData)
 		obs_data_set_string(saveData, "current_sound", QT_TO_UTF8(obj->getName()));
 
 	obs_data_set_bool(saveData, "use_countdown", ui->mediaControls->countDownTimer);
+	obs_data_set_int(saveData, "stop_fade_ms", stopFadeMs);
+
+	OBSDataArrayAutoRelease stopKeys = obs_hotkey_save(stopAllHotkey);
+	obs_data_set_array(saveData, "stop_all_hotkey", stopKeys);
 }
 
 void Soundboard::loadSource(OBSData saveData)
@@ -302,12 +572,20 @@ void Soundboard::load(OBSData saveData)
 
 	bool countdown = obs_data_get_bool(saveData, "use_countdown");
 	ui->mediaControls->countDownTimer = countdown;
+
+	obs_data_set_default_int(saveData, "stop_fade_ms", 300);
+	stopFadeMs = (uint32_t)obs_data_get_int(saveData, "stop_fade_ms");
+
+	OBSDataArrayAutoRelease stopKeys = obs_data_get_array(saveData, "stop_all_hotkey");
+	obs_hotkey_load(stopAllHotkey, stopKeys);
 }
 
 void Soundboard::clear()
 {
 	ui->mediaControls->countDownTimer = false;
 	ui->mediaControls->SetSource(nullptr);
+	mainSignals.clear();
+	releaseVoices();
 	source = nullptr;
 
 	prevPath = "";
@@ -328,6 +606,21 @@ void Soundboard::clear()
 
 void Soundboard::play(MediaObj *obj)
 {
+	if (!obj)
+		return;
+
+	playGeneration++;
+
+	if (obj->overlapEnabled()) {
+		playOnVoice(obj);
+		return;
+	}
+
+	if (!source)
+		return;
+
+	SoundGainSet(source, obj->getVolume());
+
 	QString path = obj->getPath();
 
 	if (prevPath == path) {
@@ -386,6 +679,9 @@ void Soundboard::on_actionAdd_triggered()
 
 		MediaObj *obj = add(name, path);
 		obj->setLoopEnabled(loop);
+		obj->setVolume(edit.getVolume());
+		obj->setOverlap(edit.overlapChecked());
+		obj->setTrigger(edit.getTriggerType(), edit.getTriggerName());
 	};
 
 	connect(&edit, &QDialog::accepted, this, added);
@@ -411,6 +707,9 @@ void Soundboard::on_actionEdit_triggered()
 		obj->setName(name);
 		obj->setPath(path);
 		obj->setLoopEnabled(loop);
+		obj->setVolume(edit.getVolume());
+		obj->setOverlap(edit.overlapChecked());
+		obj->setTrigger(edit.getTriggerType(), edit.getTriggerName());
 	};
 
 	connect(&edit, &QDialog::accepted, this, edited);
@@ -418,6 +717,9 @@ void Soundboard::on_actionEdit_triggered()
 	edit.setName(obj->getName());
 	edit.setPath(obj->getPath());
 	edit.setLoopChecked(obj->loopEnabled());
+	edit.setVolume(obj->getVolume());
+	edit.setOverlapChecked(obj->overlapEnabled());
+	edit.setTrigger(obj->getTriggerType(), obj->getTriggerName());
 	edit.exec();
 
 	prevPath = "";
@@ -486,6 +788,9 @@ void Soundboard::on_actionDuplicate_triggered()
 	bool loop = obj->loopEnabled();
 	MediaObj *newObj = add(name, path);
 	newObj->setLoopEnabled(loop);
+	newObj->setVolume(obj->getVolume());
+	newObj->setOverlap(obj->overlapEnabled());
+	/* No trigger on the copy: two sounds on the same trigger is rarely intended */
 }
 
 void Soundboard::on_list_customContextMenuRequested(const QPoint &pos)
@@ -507,6 +812,18 @@ void Soundboard::on_list_customContextMenuRequested(const QPoint &pos)
 		popup.addSeparator();
 	}
 
+	popup.addSeparator();
+
+	popup.addAction(QTStr("StopAll"), this, &Soundboard::stopAll);
+
+	QMenu fadeMenu(QTStr("StopFade"));
+	for (uint32_t ms : {0u, 150u, 300u, 600u, 1000u, 2000u}) {
+		QString label = ms == 0 ? QTStr("StopFade.None") : QString::number(ms) + " ms";
+		QAction *a = fadeMenu.addAction(label, this, [this, ms]() { stopFadeMs = ms; });
+		a->setCheckable(true);
+		a->setChecked(stopFadeMs == ms);
+	}
+	popup.addMenu(&fadeMenu);
 	popup.addSeparator();
 
 	QMenu subMenu(MainStr("Basic.Main.ListMode"));
@@ -653,6 +970,8 @@ OBS_MODULE_USE_DEFAULT_LOCALE("Soundboard", "en-US")
 bool obs_module_load(void)
 {
 	blog(LOG_INFO, "Soundboard plugin version %s is loaded", PLUGIN_VERSION);
+
+	SoundGainRegister();
 
 	return true;
 }

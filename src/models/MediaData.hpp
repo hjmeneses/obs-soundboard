@@ -5,6 +5,12 @@
 #include <QObject>
 #include <vector>
 
+enum MediaTrigger {
+	TRIGGER_NONE = 0,
+	TRIGGER_TRANSITION = 1, /* when this transition starts */
+	TRIGGER_SCENE = 2,      /* when this scene goes to program */
+};
+
 class MediaObj : public QObject {
 	Q_OBJECT
 
@@ -17,6 +23,9 @@ private:
 	QString path = "";
 	bool loop = false;
 	float volume = 1.0f;
+	bool overlap = false;
+	int triggerType = 0; /* MediaTrigger */
+	QString triggerName;
 
 	obs_hotkey_id hotkey = OBS_INVALID_HOTKEY_ID;
 
@@ -30,6 +39,7 @@ public:
 
 	static MediaObj *findByUUID(const QString &uuid);
 	static MediaObj *findByName(const QString &name);
+	static const std::vector<MediaObj *> &all() { return mediaItems; }
 
 	QString getUUID();
 
@@ -46,6 +56,19 @@ public:
 
 	void setVolume(float volume);
 	float getVolume();
+
+	/* Plays on its own voice, over whatever is already playing */
+	void setOverlap(bool enable) { overlap = enable; }
+	bool overlapEnabled() const { return overlap; }
+
+	/* Plays by itself when a transition starts or a scene goes live */
+	void setTrigger(int type, const QString &name)
+	{
+		triggerType = type;
+		triggerName = name;
+	}
+	int getTriggerType() const { return triggerType; }
+	QString getTriggerName() const { return triggerName; }
 
 signals:
 	void hotkeyPressed(MediaObj *obj);

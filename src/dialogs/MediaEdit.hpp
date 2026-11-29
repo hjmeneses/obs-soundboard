@@ -29,4 +29,14 @@ public:
 
 	void setLoopChecked(bool checked);
 	bool loopChecked();
+
+	void setVolume(float volume);
+	float getVolume();
+
+	void setOverlapChecked(bool checked);
+	bool overlapChecked();
+
+	void setTrigger(int type, const QString &name);
+	int getTriggerType();
+	QString getTriggerName();
 };
