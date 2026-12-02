@@ -11,9 +11,11 @@
 
 #include "components/SceneTree.hpp"
 #include "components/MediaControls.hpp"
+#include "components/AudioControls.hpp"
 #include "dialogs/MediaEdit.hpp"
 #include "models/MediaData.hpp"
 #include "audio/SoundGain.hpp"
+#include "utils/ReopenPath.hpp"
 
 #include <QAction>
 #include <QTimer>
@@ -69,6 +71,16 @@ void onSave(obs_data_t *saveData, bool saving, void *data)
 void onEvent(enum obs_frontend_event event, void *data)
 {
 	static_cast<Soundboard *>(data)->onFrontendEvent(event);
+}
+
+/* The players are only started from the dock. With the Media Source default
+ * (restart when activated) anything that activates the source again, such as
+ * a scene switch, replays the last sound, and the restarted audio arrives
+ * with an old timestamp, so OBS maxes out its audio buffering. */
+void setPlayerSettings(obs_data_t *settings)
+{
+	obs_data_set_bool(settings, "restart_on_activate", false);
+	obs_data_set_bool(settings, "close_when_inactive", false);
 }
 
 /* Output channels: the main player uses 63, the overlap voices the ones below */
@@ -154,6 +166,49 @@ Soundboard::Soundboard(QWidget *parent) : QWidget(parent), ui(new Ui_Soundboard)
 		},
 		this);
 
+	/* The player is a private source, so it isn't in the OBS mixer: its volume,
+	 * mute, monitoring, tracks and balance are controlled from the dock */
+	audioControls = new AudioControls(this);
+	if (auto *box = qobject_cast<QBoxLayout *>(ui->mediaControls->parentWidget()->layout()))
+		box->insertWidget(box->indexOf(ui->mediaControls) + 1, audioControls);
+
+	muteHotkeys = obs_hotkey_pair_register_frontend(
+		"Soundboard.Mute", obs_module_text("MuteHotkey"), "Soundboard.Unmute", obs_module_text("UnmuteHotkey"),
+		[](void *data, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			obs_source_t *s = static_cast<Soundboard *>(data)->source;
+			if (!pressed || !s || obs_source_muted(s))
+				return false;
+			obs_source_set_muted(s, true);
+			return true;
+		},
+		[](void *data, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			obs_source_t *s = static_cast<Soundboard *>(data)->source;
+			if (!pressed || !s || !obs_source_muted(s))
+				return false;
+			obs_source_set_muted(s, false);
+			return true;
+		},
+		this, this);
+
+	monitorHotkeys = obs_hotkey_pair_register_frontend(
+		"Soundboard.MonitorOn", obs_module_text("MonitorOnHotkey"), "Soundboard.MonitorOff",
+		obs_module_text("MonitorOffHotkey"),
+		[](void *data, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			obs_source_t *s = static_cast<Soundboard *>(data)->source;
+			if (!pressed || !s || obs_source_get_monitoring_enabled(s))
+				return false;
+			obs_source_set_monitoring_enabled(s, true);
+			return true;
+		},
+		[](void *data, obs_hotkey_pair_id, obs_hotkey_t *, bool pressed) {
+			obs_source_t *s = static_cast<Soundboard *>(data)->source;
+			if (!pressed || !s || !obs_source_get_monitoring_enabled(s))
+				return false;
+			obs_source_set_monitoring_enabled(s, false);
+			return true;
+		},
+		this, this);
+
 	voices.resize(VOICE_COUNT);
 }
 
@@ -162,6 +217,8 @@ Soundboard::~Soundboard()
 	obs_frontend_remove_event_callback(onEvent, this);
 	obs_frontend_remove_save_callback(onSave, this);
 	obs_hotkey_unregister(stopAllHotkey);
+	obs_hotkey_pair_unregister(muteHotkeys);
+	obs_hotkey_pair_unregister(monitorHotkeys);
 }
 
 MediaObj *Soundboard::getCurrentMediaObj()
@@ -191,10 +248,12 @@ QListWidgetItem *Soundboard::findItem(MediaObj *obj)
 void Soundboard::createSource()
 {
 	if (obs_obj_invalid(source)) {
-		source = obs_source_create("ffmpeg_source", obs_module_text("Soundboard"), nullptr, nullptr);
-		obs_source_set_hidden(source, true);
+		OBSDataAutoRelease settings = obs_data_create();
+		setPlayerSettings(settings);
+		source = obs_source_create_private("ffmpeg_source", obs_module_text("Soundboard"), settings);
 
 		ui->mediaControls->SetSource(source.Get());
+		audioControls->SetSource(source.Get());
 	}
 
 	obs_set_output_source(MAIN_CHANNEL, source);
@@ -209,9 +268,8 @@ void Soundboard::createSource()
 	mainSignals.clear();
 	signal_handler_t *sh = obs_source_get_signal_handler(source);
 	auto follow = [](void *data, calldata_t *) {
-		QMetaObject::invokeMethod(static_cast<Soundboard *>(data), [sb = static_cast<Soundboard *>(data)]() {
-			sb->syncVoices();
-		});
+		QMetaObject::invokeMethod(static_cast<Soundboard *>(data),
+					  [sb = static_cast<Soundboard *>(data)]() { sb->syncVoices(); });
 	};
 	mainSignals.emplace_back(sh, "volume", follow, this);
 	mainSignals.emplace_back(sh, "mute", follow, this);
@@ -230,7 +288,7 @@ void Soundboard::syncVoice(Voice &v)
 
 	obs_source_set_volume(v.source, obs_source_get_volume(source));
 	obs_source_set_muted(v.source, obs_source_muted(source));
-	obs_source_set_monitoring_type(v.source, obs_source_get_monitoring_type(source));
+	obs_source_set_monitoring_enabled(v.source, obs_source_get_monitoring_enabled(source));
 	obs_source_set_audio_mixers(v.source, obs_source_get_audio_mixers(source));
 	obs_source_set_balance_value(v.source, obs_source_get_balance_value(source));
 
@@ -271,8 +329,7 @@ void Soundboard::syncVoice(Voice &v)
 	SoundGainGet(v.source);
 	for (obs_source_t *f : c.filters) {
 		OBSDataAutoRelease s = obs_source_get_settings(f);
-		OBSSourceAutoRelease dup =
-			obs_source_create_private(obs_source_get_id(f), obs_source_get_name(f), s);
+		OBSSourceAutoRelease dup = obs_source_create_private(obs_source_get_id(f), obs_source_get_name(f), s);
 		if (!dup)
 			continue;
 		obs_source_set_enabled(dup, obs_source_enabled(f));
@@ -307,8 +364,8 @@ void Soundboard::playOnVoice(MediaObj *obj)
 			break;
 		}
 		obs_media_state st = obs_source_media_get_state(v.source);
-		if (st != OBS_MEDIA_STATE_PLAYING && st != OBS_MEDIA_STATE_PAUSED &&
-		    st != OBS_MEDIA_STATE_OPENING && st != OBS_MEDIA_STATE_BUFFERING) {
+		if (st != OBS_MEDIA_STATE_PLAYING && st != OBS_MEDIA_STATE_PAUSED && st != OBS_MEDIA_STATE_OPENING &&
+		    st != OBS_MEDIA_STATE_BUFFERING) {
 			pick = i;
 			break;
 		}
@@ -331,18 +388,13 @@ void Soundboard::playOnVoice(MediaObj *obj)
 	SoundGainSet(v.source, obj->getVolume());
 	v.started = os_gettime_ns();
 
-	if (v.path == obj->getPath()) {
-		obs_source_media_restart(v.source);
-		return;
-	}
-	v.path = obj->getPath();
+	v.path = PathToOpen(obj->getPath(), v.path);
 
 	OBSDataAutoRelease settings = obs_data_create();
 	obs_data_set_bool(settings, "is_local_file", true);
 	obs_data_set_string(settings, "local_file", QT_TO_UTF8(v.path));
 	obs_data_set_bool(settings, "looping", obj->loopEnabled());
-	obs_data_set_bool(settings, "restart_on_activate", false);
-	obs_data_set_bool(settings, "close_when_inactive", false);
+	setPlayerSettings(settings);
 	obs_source_update(v.source, settings);
 }
 
@@ -498,6 +550,20 @@ void Soundboard::save(OBSData saveData)
 
 	OBSDataArrayAutoRelease stopKeys = obs_hotkey_save(stopAllHotkey);
 	obs_data_set_array(saveData, "stop_all_hotkey", stopKeys);
+
+	obs_data_array_t *on = nullptr, *off = nullptr;
+	obs_hotkey_pair_save(muteHotkeys, &on, &off);
+	obs_data_set_array(saveData, "audio_mute_hotkey", on);
+	obs_data_set_array(saveData, "audio_unmute_hotkey", off);
+	obs_data_array_release(on);
+	obs_data_array_release(off);
+
+	on = off = nullptr;
+	obs_hotkey_pair_save(monitorHotkeys, &on, &off);
+	obs_data_set_array(saveData, "monitor_on_hotkey", on);
+	obs_data_set_array(saveData, "monitor_off_hotkey", off);
+	obs_data_array_release(on);
+	obs_data_array_release(off);
 }
 
 void Soundboard::loadSource(OBSData saveData)
@@ -505,14 +571,20 @@ void Soundboard::loadSource(OBSData saveData)
 	OBSDataAutoRelease sourceData = obs_data_get_obj(saveData, "soundboard_source");
 
 	if (sourceData) {
-		obs_data_set_obj(sourceData, "settings", nullptr);
-		source = obs_load_source(sourceData);
-		obs_source_set_hidden(source, true);
+		OBSDataAutoRelease settings = obs_data_create();
+		setPlayerSettings(settings);
+		obs_data_set_obj(sourceData, "settings", settings);
+		/* Private: OBS doesn't save it in the scene collection (we do, here) and
+		 * it isn't listed with the user's sources. Older versions saved the same
+		 * data for a public source, so it loads as is (volume, mute, monitoring,
+		 * tracks, balance and filters). */
+		source = obs_load_private_source(sourceData);
 
 		if (obs_obj_invalid(source))
 			return;
 
 		ui->mediaControls->SetSource(source.Get());
+		audioControls->SetSource(source.Get());
 	}
 }
 
@@ -578,17 +650,32 @@ void Soundboard::load(OBSData saveData)
 
 	OBSDataArrayAutoRelease stopKeys = obs_data_get_array(saveData, "stop_all_hotkey");
 	obs_hotkey_load(stopAllHotkey, stopKeys);
+
+	/* Mute and monitoring hotkeys used to belong to the public source; take
+	 * them from there the first time */
+	OBSDataAutoRelease sourceData = obs_data_get_obj(saveData, "soundboard_source");
+	OBSDataAutoRelease oldKeys = sourceData ? obs_data_get_obj(sourceData, "hotkeys") : nullptr;
+	auto loadPair = [&](obs_hotkey_pair_id id, const char *on, const char *off, const char *oldOn,
+			    const char *oldOff) {
+		bool saved = obs_data_has_user_value(saveData, on);
+		OBSDataArrayAutoRelease a = saved ? obs_data_get_array(saveData, on)
+						  : (oldKeys ? obs_data_get_array(oldKeys, oldOn) : nullptr);
+		OBSDataArrayAutoRelease b = saved ? obs_data_get_array(saveData, off)
+						  : (oldKeys ? obs_data_get_array(oldKeys, oldOff) : nullptr);
+		obs_hotkey_pair_load(id, a, b);
+	};
+	loadPair(muteHotkeys, "audio_mute_hotkey", "audio_unmute_hotkey", "libobs.mute", "libobs.unmute");
+	loadPair(monitorHotkeys, "monitor_on_hotkey", "monitor_off_hotkey", "libobs.monitor-on", "libobs.monitor-off");
 }
 
 void Soundboard::clear()
 {
 	ui->mediaControls->countDownTimer = false;
 	ui->mediaControls->SetSource(nullptr);
+	audioControls->SetSource(nullptr);
 	mainSignals.clear();
 	releaseVoices();
 	source = nullptr;
-
-	prevPath = "";
 
 	for (int i = 0; i < ui->list->count(); i++) {
 		QListWidgetItem *item = ui->list->item(i);
@@ -621,14 +708,8 @@ void Soundboard::play(MediaObj *obj)
 
 	SoundGainSet(source, obj->getVolume());
 
-	QString path = obj->getPath();
-
-	if (prevPath == path) {
-		obs_source_media_restart(source);
-		return;
-	}
-
-	prevPath = path;
+	OBSDataAutoRelease current = obs_source_get_settings(source);
+	QString path = PathToOpen(obj->getPath(), obs_data_get_string(current, "local_file"));
 
 	QListWidgetItem *item = findItem(obj);
 
@@ -636,6 +717,7 @@ void Soundboard::play(MediaObj *obj)
 	obs_data_set_bool(settings, "looping", obj->loopEnabled());
 	obs_data_set_string(settings, "local_file", QT_TO_UTF8(path));
 	obs_data_set_bool(settings, "is_local_file", true);
+	setPlayerSettings(settings);
 	obs_source_update(source, settings);
 
 	ui->list->setCurrentItem(item);
@@ -721,8 +803,6 @@ void Soundboard::on_actionEdit_triggered()
 	edit.setOverlapChecked(obj->overlapEnabled());
 	edit.setTrigger(obj->getTriggerType(), obj->getTriggerName());
 	edit.exec();
-
-	prevPath = "";
 }
 
 void Soundboard::on_list_itemClicked()

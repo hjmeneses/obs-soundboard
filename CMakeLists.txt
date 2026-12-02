@@ -33,6 +33,9 @@ if(ENABLE_QT)
     PROPERTIES AUTOMOC ON AUTOUIC ON AUTORCC ON
   )
   set_property(TARGET ${CMAKE_PROJECT_NAME} APPEND PROPERTY AUTOUIC_SEARCH_PATHS src/forms)
+  # moc asks the compiler for its predefined macros; on the macOS runners that call fails with
+  # "conflicting deployment targets", and the plugin does not need them
+  set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES AUTOMOC_COMPILER_PREDEFINES OFF)
 endif()
 
 target_sources(
@@ -49,6 +52,9 @@ target_sources(
     src/components/SliderIgnorewheel.cpp
     src/components/MediaControls.cpp
     src/components/MediaControls.hpp
+    src/components/AudioControls.cpp
+    src/components/AudioControls.hpp
+    src/utils/ReopenPath.hpp
     src/dialogs/MediaEdit.hpp
     src/dialogs/MediaEdit.cpp
     src/models/MediaData.hpp

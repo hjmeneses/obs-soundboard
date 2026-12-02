@@ -21,7 +21,6 @@ class Soundboard : public QWidget {
 	Q_OBJECT
 
 private:
-	QString prevPath;
 	std::unique_ptr<Ui_Soundboard> ui;
 
 	MediaObj *getCurrentMediaObj();
@@ -50,6 +49,11 @@ private:
 
 	/* Stop all, with an optional fade out */
 	obs_hotkey_id stopAllHotkey = OBS_INVALID_HOTKEY_ID;
+
+	/* Mute and monitoring of the player (a private source has no hotkeys of its own) */
+	class AudioControls *audioControls = nullptr;
+	obs_hotkey_pair_id muteHotkeys = OBS_INVALID_HOTKEY_PAIR_ID;
+	obs_hotkey_pair_id monitorHotkeys = OBS_INVALID_HOTKEY_PAIR_ID;
 	uint32_t stopFadeMs = 300;
 	uint64_t playGeneration = 0;
 

@@ -1,5 +1,6 @@
 #include "MediaControls.hpp"
 #include "ui_MediaControls.h"
+#include "../utils/ReopenPath.hpp"
 
 #include <obs-frontend-api.h>
 
@@ -380,9 +381,20 @@ void MediaControls::on_playPauseButton_clicked()
 void MediaControls::RestartMedia()
 {
 	OBSSource source = OBSGetStrongRef(weakSource);
-	if (source) {
+	if (!source)
+		return;
+
+	/* A local file is opened again instead of restarted, see ReopenPath.hpp */
+	OBSDataAutoRelease settings = obs_source_get_settings(source);
+	const char *file = obs_data_get_string(settings, "local_file");
+	if (!obs_data_get_bool(settings, "is_local_file") || !*file) {
 		obs_source_media_restart(source);
+		return;
 	}
+
+	OBSDataAutoRelease update = obs_data_create();
+	obs_data_set_string(update, "local_file", AlternatePath(QString::fromUtf8(file)).toUtf8().constData());
+	obs_source_update(source, update);
 }
 
 void MediaControls::PlayMedia()
