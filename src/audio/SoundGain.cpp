@@ -113,8 +113,8 @@ obs_source_t *SoundGainGet(obs_source_t *source)
 	/* First in the chain, so the user's filters (a limiter, for example) see
 	 * the sound at its own volume */
 	size_t n = 0;
-	obs_source_enum_filters(source, [](obs_source_t *, obs_source_t *, void *p) { (*static_cast<size_t *>(p))++; },
-				&n);
+	obs_source_enum_filters(
+		source, [](obs_source_t *, obs_source_t *, void *p) { (*static_cast<size_t *>(p))++; }, &n);
 	for (size_t i = 1; i < n; i++)
 		obs_source_filter_set_order(source, filter, OBS_ORDER_MOVE_UP);
 	return filter.Get();
