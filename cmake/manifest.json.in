@@ -1,0 +1,19 @@
+{
+  "display_name": "OBS Soundboard",
+  "id": "com.github.hjmeneses.obs-soundboard",
+  "version": "@PLUGIN_VERSION@",
+  "authors": [
+    "cg2121",
+    "hjmeneses"
+  ],
+  "name": "obs-soundboard",
+  "description": "Soundboard dock with per-sound volume, overlap, triggers and audio controls; fork of cg2121's OBS Soundboard for OBS 33",
+  "os_arch": "windows-x64, macos, ubuntu-x86_64",
+  "urls": {
+    "repository": "https://github.com/hjmeneses/obs-soundboard",
+    "website": "https://github.com/hjmeneses/obs-soundboard",
+    "support": "https://github.com/hjmeneses/obs-soundboard/issues"
+  },
+  "has_banner": false,
+  "has_icon": false
+}

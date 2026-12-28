@@ -34,16 +34,13 @@
   },
   "platformConfig": {
     "macos": {
-      "bundleId": "com.obs-plugin.obs-soundboard"
-    },
-    "windows": {
-      "appUUID": "A6E6709D-CF9E-4BF8-98B9-CCC9EC0DB839"
+      "bundleId": "io.github.hjmeneses.obs-soundboard"
     }
   },
   "name": "obs-soundboard",
   "displayName": "OBS Soundboard",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "author": "cg2121",
-  "website": "https://github.com/cg2121",
-  "email": "claytong1214@gmail.com"
+  "website": "https://github.com/hjmeneses/obs-soundboard",
+  "email": "60237609+hjmeneses@users.noreply.github.com"
 }
